@@ -204,6 +204,23 @@ class SubArrayParser {
         this.arraySoFar = [];
         // because we're in an array, trade listener depth for array depth
         stringListeners.forEach(listener => { listener.arrayDepth++; listener.depth--; });
+        // A path can skip entire elements. Separate only elements that actually
+        // emit to this listener, even when a value arrives in multiple chunks.
+        this.elementListeners = stringListeners.map(listener => {
+            let lastIndex = -1;
+            return Object.assign(Object.assign({}, listener), { observer: {
+                    next: (chunk) => {
+                        const index = this.arraySoFar.length;
+                        if (lastIndex !== -1 && lastIndex !== index) {
+                            listener.observer.next(",");
+                        }
+                        lastIndex = index;
+                        listener.observer.next(chunk);
+                    },
+                    error: (error) => listener.observer.error(error),
+                    complete: () => listener.observer.complete()
+                } });
+        });
         // objectListeners have no depth
         objectListeners.forEach(listener => { listener.arrayDepth++; });
     }
@@ -237,8 +254,10 @@ class SubArrayParser {
                         if (!chunk)
                             return this;
                         // determine listeners
-                        const stringListeners = this.stringListeners;
-                        stringListeners.forEach(listener => { listener.depth++; });
+                        const stringListeners = this.elementListeners;
+                        stringListeners.forEach((listener, i) => {
+                            listener.depth = this.stringListeners[i].depth + 1;
+                        });
                         const objectListeners = this.objectListeners;
                         // expect { or [ or " or number
                         switch (chunk[0]) {
@@ -259,8 +278,6 @@ class SubArrayParser {
                             }
                             case "]": {
                                 if (trailingCommasAllowed) {
-                                    // reduce listener depth again, like at the end of an object
-                                    stringListeners.forEach(listener => { listener.depth--; });
                                     this.__close();
                                     return this.parent.__pass(chunk.slice(1), this.arraySoFar);
                                 }
@@ -283,14 +300,6 @@ class SubArrayParser {
                         return this;
                     if (chunk[0] === ",") {
                         this.mode = BEFORE_VALUE;
-                        // for string listeners meeting or exceeding max depth, emit ","
-                        //this.stringListeners.filter(listener => listener.depth >= listener.path.length-1).forEach(listener => {
-                        //    listener.observer.next(",");
-                        //});
-                        // always emit
-                        this.stringListeners.forEach(listener => {
-                            listener.observer.next(",");
-                        });
                         chunk = chunk.slice(1);
                         continue chunkDigest;
                     }

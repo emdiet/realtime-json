@@ -40,7 +40,7 @@ const AFTER_VALUE: MODE = Symbol("AFTER_VALUE"); // white space until , or ] or 
 const END: MODE = Symbol("END"); 
 
 
-type StringListener = {path: string[], depth: number, observer: Subject<string>, arrayDepth: number};
+type StringListener = {path: string[], depth: number, observer: Observer<string>, arrayDepth: number};
 type ObjectListener = {path: readonly string[], observer: Subject<any>, arrayDepth: number};
 
 export class RealtimeJSONParser implements __PushPassAble, __Emissive {
@@ -218,6 +218,7 @@ export class RealtimeJSONParser implements __PushPassAble, __Emissive {
 class SubArrayParser implements __PushPassAble, __Emissive {
     private mode: MODE = START;
     private readonly arraySoFar: any[] = [];
+    private readonly elementListeners: StringListener[];
     /** Transitions 
     *  
     * START -> BEFOREVALUE // eg.: [ followed by whitespace until value
@@ -232,6 +233,26 @@ class SubArrayParser implements __PushPassAble, __Emissive {
     constructor(private parent: __PushPassAble, private stringListeners: StringListener[], private objectListeners: ObjectListener[]) {
         // because we're in an array, trade listener depth for array depth
         stringListeners.forEach(listener => {listener.arrayDepth++; listener.depth--});
+        // A path can skip entire elements. Separate only elements that actually
+        // emit to this listener, even when a value arrives in multiple chunks.
+        this.elementListeners = stringListeners.map(listener => {
+            let lastIndex = -1;
+            return {
+                ...listener,
+                observer: {
+                    next: (chunk: string) => {
+                        const index = this.arraySoFar.length;
+                        if(lastIndex !== -1 && lastIndex !== index) {
+                            listener.observer.next(",");
+                        }
+                        lastIndex = index;
+                        listener.observer.next(chunk);
+                    },
+                    error: (error: Error) => listener.observer.error(error),
+                    complete: () => listener.observer.complete()
+                }
+            };
+        });
         // objectListeners have no depth
         objectListeners.forEach(listener => {listener.arrayDepth++});
     }
@@ -266,8 +287,10 @@ class SubArrayParser implements __PushPassAble, __Emissive {
                     if(!chunk) return this;
 
                     // determine listeners
-                    const stringListeners = this.stringListeners;
-                    stringListeners.forEach(listener => {listener.depth++;});
+                    const stringListeners = this.elementListeners;
+                    stringListeners.forEach((listener, i) => {
+                        listener.depth = this.stringListeners[i].depth + 1;
+                    });
                     const objectListeners = this.objectListeners;
 
                     // expect { or [ or " or number
@@ -289,9 +312,6 @@ class SubArrayParser implements __PushPassAble, __Emissive {
                         }
                         case "]" : {
                             if(trailingCommasAllowed) {
-                                // reduce listener depth again, like at the end of an object
-                                stringListeners.forEach(listener => {listener.depth--;});
-
                                 this.__close();
                                 return this.parent.__pass(chunk.slice(1), this.arraySoFar);
                             } else {
@@ -312,17 +332,6 @@ class SubArrayParser implements __PushPassAble, __Emissive {
                     if(!chunk) return this;
                     if(chunk[0] === ",") {
                         this.mode = BEFORE_VALUE;
-
-                        // for string listeners meeting or exceeding max depth, emit ","
-                        //this.stringListeners.filter(listener => listener.depth >= listener.path.length-1).forEach(listener => {
-                        //    listener.observer.next(",");
-                        //});
-
-                        // always emit
-                        this.stringListeners.forEach(listener => {
-                            listener.observer.next(",");
-                        });
-
                         chunk = chunk.slice(1);
                         continue chunkDigest;
                     } else if(chunk[0] === "]") {
